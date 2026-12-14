@@ -612,6 +612,22 @@ fn try_antigravity_ps_fallback(cmd: &str) -> Option<String> {
         "cmd" | "cmd.exe" => rest_after_first
             .split_whitespace()
             .any(|w| w.eq_ignore_ascii_case("/c")),
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
+            rest_after_first.split_whitespace().any(|w| {
+                w.eq_ignore_ascii_case("-command")
+                    || w.eq_ignore_ascii_case("-c")
+                    || w.eq_ignore_ascii_case("-file")
+                    || w.eq_ignore_ascii_case("-f")
+            })
+        }
+        "python" | "python.exe" | "python3" | "python3.exe" | "py" | "py.exe" => {
+            // Skip interactive REPL, -i, and ssh_skill.py (which has its own --raw / folding valve)
+            !rest_after_first.is_empty()
+                && !lower.contains("ssh_skill.py")
+                && !rest_after_first
+                    .split_whitespace()
+                    .any(|w| w == "-i" || w.eq_ignore_ascii_case("--interactive"))
+        }
         _ if clean_first.ends_with(".bat") || clean_first.ends_with(".cmd") => true,
         _ => false,
     };
@@ -3879,6 +3895,10 @@ mod tests {
         // Guards: interactive adb shell, file redirects, multiline, and rtk bypass must pass through
         for skip in [
             "adb shell",
+            "python",
+            "python -i script.py",
+            r"D:\Python314\python.exe C:\Users\timer\.agents\skills\ssh-skill\scripts\ssh_skill.py exec mac ls",
+            "pwsh.exe",
             "Select-String -Path a.log -Pattern foo > out.txt",
             "Get-ChildItem . | Out-File list.txt",
             "rtk bypass Select-String -Path a.log -Pattern foo",
@@ -3891,11 +3911,15 @@ mod tests {
             );
         }
 
-        // Direct .bat / .cmd script invocations should also be wrapped
+        // Direct .bat / .cmd, non-interactive python, and pwsh -Command/-File should be wrapped
         for script in [
             r".\tools\build_win32.bat",
             r"& 'D:\Github\bighelper_dll\tools\build_win32.bat'",
             r"Set-Location D:\Github\bighelper_dll; .\tools\build.cmd --release",
+            r"D:\Python314\python.exe C:\work\inspect.py",
+            r#"$env:PYTHONUTF8='1'; & 'D:\Python314\python.exe' -c "print('hi')""#,
+            r#"pwsh.exe -NoLogo -NoProfile -NonInteractive -Command "Get-ChildItem . -Recurse""#,
+            r"pwsh.exe -NoLogo -NoProfile -NonInteractive -File build.ps1",
         ] {
             let v = run_antigravity_inner(&antigravity_input(script));
             let rewritten = v
