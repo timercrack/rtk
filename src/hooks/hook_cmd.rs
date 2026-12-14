@@ -612,6 +612,7 @@ fn try_antigravity_ps_fallback(cmd: &str) -> Option<String> {
         "cmd" | "cmd.exe" => rest_after_first
             .split_whitespace()
             .any(|w| w.eq_ignore_ascii_case("/c")),
+        _ if clean_first.ends_with(".bat") || clean_first.ends_with(".cmd") => true,
         _ => false,
     };
 
@@ -3887,6 +3888,23 @@ mod tests {
             assert!(
                 v.get("overwrite").is_none(),
                 "expected passthrough for {skip:?}, got {v}"
+            );
+        }
+
+        // Direct .bat / .cmd script invocations should also be wrapped
+        for script in [
+            r".\tools\build_win32.bat",
+            r"& 'D:\Github\bighelper_dll\tools\build_win32.bat'",
+            r"Set-Location D:\Github\bighelper_dll; .\tools\build.cmd --release",
+        ] {
+            let v = run_antigravity_inner(&antigravity_input(script));
+            let rewritten = v
+                .pointer("/overwrite/CommandLine")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            assert!(
+                rewritten.contains("rtk pipe -f generic"),
+                "expected fallback wrapper for {script:?}, got {v}"
             );
         }
     }
