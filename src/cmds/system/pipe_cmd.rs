@@ -41,8 +41,54 @@ pub fn resolve_filter(name: &str) -> Option<fn(&str) -> String> {
     }
 }
 
-const GENERIC_MAX_CHARS: usize = 6000;
-const GENERIC_MAX_LINES: usize = 150;
+const GENERIC_MAX_CHARS: usize = 2400;
+const GENERIC_MAX_LINES: usize = 40;
+const GENERIC_HEAD_MAX_LINES: usize = 8;
+const GENERIC_HEAD_MAX_BYTES: usize = 600;
+const GENERIC_TAIL_MAX_LINES: usize = 20;
+const GENERIC_TAIL_MAX_BYTES: usize = 1200;
+const GENERIC_DIAG_MAX_LINES: usize = 15;
+const GENERIC_DIAG_MAX_BYTES: usize = 1000;
+
+fn is_diagnostic_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Ignore benign zero-count summaries like "0 error(s), 0 warning(s)"
+    if (lower.contains("0 error") || lower.contains("0 warning"))
+        && !lower.contains("fatal")
+        && !lower.contains("failed")
+        && !lower.contains("error:")
+        && !lower.contains("warning:")
+    {
+        return false;
+    }
+    const PATTERNS: &[&str] = &[
+        "error:",
+        "error[",
+        "error c",
+        "error lnk",
+        "error msb",
+        "fatal error",
+        "fatal:",
+        "cmake error",
+        "failed",
+        "traceback",
+        "panicked at",
+        "exception",
+        "unresolved external",
+        "undefined reference",
+        "cannot open",
+        "no such file",
+        "warning:",
+        "warning c",
+        "warning lnk",
+        "warning msb",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
 
 fn strip_ansi_sequences(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -125,34 +171,55 @@ fn generic_wrapper(input: &str) -> String {
         return cleaned;
     }
 
-    let head_budget = (GENERIC_MAX_CHARS * 45) / 100;
-    let tail_budget = (GENERIC_MAX_CHARS * 45) / 100;
-
     let mut head_parts: Vec<&str> = Vec::new();
     let mut head_bytes = 0usize;
     let mut head_idx = 0usize;
-    while head_idx < collapsed.len() && head_bytes + collapsed[head_idx].len() < head_budget {
+    while head_idx < collapsed.len()
+        && head_parts.len() < GENERIC_HEAD_MAX_LINES
+        && head_bytes + collapsed[head_idx].len() < GENERIC_HEAD_MAX_BYTES
+    {
         head_parts.push(&collapsed[head_idx]);
         head_bytes += collapsed[head_idx].len() + 1;
         head_idx += 1;
     }
     if head_parts.is_empty() && !cleaned.is_empty() {
-        let cut = cleaned.floor_char_boundary(head_budget.min(cleaned.len()));
+        let cut = cleaned.floor_char_boundary(GENERIC_HEAD_MAX_BYTES.min(cleaned.len()));
         head_parts.push(&cleaned[..cut]);
     }
 
     let mut tail_parts: Vec<&str> = Vec::new();
     let mut tail_bytes = 0usize;
     let mut tail_idx = collapsed.len();
-    while tail_idx > head_idx && tail_bytes + collapsed[tail_idx - 1].len() < tail_budget {
+    while tail_idx > head_idx
+        && tail_parts.len() < GENERIC_TAIL_MAX_LINES
+        && tail_bytes + collapsed[tail_idx - 1].len() < GENERIC_TAIL_MAX_BYTES
+    {
         tail_idx -= 1;
         tail_parts.push(&collapsed[tail_idx]);
         tail_bytes += collapsed[tail_idx].len() + 1;
     }
     tail_parts.reverse();
     if tail_parts.is_empty() && !cleaned.is_empty() {
-        let start = cleaned.ceil_char_boundary(cleaned.len().saturating_sub(tail_budget));
+        let start = cleaned.ceil_char_boundary(cleaned.len().saturating_sub(GENERIC_TAIL_MAX_BYTES));
         tail_parts.push(&cleaned[start..]);
+    }
+
+    // Surface diagnostic lines (errors/warnings/failures) from the omitted middle
+    let mut diag_parts: Vec<&str> = Vec::new();
+    let mut diag_bytes = 0usize;
+    let mut diag_total = 0usize;
+    if tail_idx > head_idx {
+        for line in &collapsed[head_idx..tail_idx] {
+            if is_diagnostic_line(line) {
+                diag_total += 1;
+                if diag_parts.len() < GENERIC_DIAG_MAX_LINES
+                    && diag_bytes + line.len() < GENERIC_DIAG_MAX_BYTES
+                {
+                    diag_parts.push(line.as_str());
+                    diag_bytes += line.len() + 1;
+                }
+            }
+        }
     }
 
     let head_text = head_parts.join("\n");
@@ -160,15 +227,36 @@ fn generic_wrapper(input: &str) -> String {
     let omitted_lines = tail_idx.saturating_sub(head_idx);
     let omitted_bytes = cleaned
         .len()
-        .saturating_sub(head_text.len() + tail_text.len());
+        .saturating_sub(head_text.len() + tail_text.len() + diag_bytes);
     let recall_hint = crate::core::tee::force_tee_hint(input, "pipe_generic")
         .map(|h| format!(" {}", h))
         .unwrap_or_default();
 
-    format!(
-        "{}\n... [rtk generic condensed: omitted ~{} bytes / {} lines{}] ...\n{}",
-        head_text, omitted_bytes, omitted_lines, recall_hint, tail_text
-    )
+    if diag_parts.is_empty() {
+        format!(
+            "{}\n... [rtk generic condensed: omitted ~{} bytes / {} lines{}] ...\n{}",
+            head_text, omitted_bytes, omitted_lines, recall_hint, tail_text
+        )
+    } else {
+        let mut diag_block = diag_parts.join("\n");
+        if diag_total > diag_parts.len() {
+            diag_block.push_str(&format!(
+                "\n... (+{} more diagnostic lines)",
+                diag_total - diag_parts.len()
+            ));
+        }
+        format!(
+            "{}\n... [rtk generic condensed: omitted ~{} bytes / {} lines, surfaced {}/{} diagnostics{}] ...\n{}\n...\n{}",
+            head_text,
+            omitted_bytes,
+            omitted_lines,
+            diag_parts.len(),
+            diag_total,
+            recall_hint,
+            diag_block,
+            tail_text
+        )
+    }
 }
 
 fn go_test_wrapper(input: &str) -> String {
@@ -1040,5 +1128,34 @@ Total Test time (real) =   0.01 sec\n";
         assert!(folded.contains("entry-0000"), "out={folded}");
         assert!(folded.contains("entry-0299"), "out={folded}");
         assert!(folded.contains("rtk recall "), "out={folded}");
+        assert!(
+            folded.len() < 2600,
+            "expected aggressive condensation, len={}",
+            folded.len()
+        );
+    }
+
+    #[test]
+    fn test_generic_wrapper_surfaces_middle_diagnostics_and_skips_zero_summaries() {
+        let mut build_log = String::new();
+        for i in 0..80 {
+            if i == 35 {
+                build_log.push_str("foo.cpp(42): error C2065: 'x': undeclared identifier\n");
+            } else if i == 40 {
+                build_log.push_str("bar.cpp(10): warning C4101: unreferenced local variable\n");
+            } else if i == 45 {
+                build_log.push_str("Build succeeded: 0 error(s), 0 warning(s)\n");
+            } else {
+                build_log.push_str(&format!("[{i:02}/80] Building CXX object src/mod_{i}.cpp.obj\n"));
+            }
+        }
+        let tmp = crate::core::test_isolation::tempdir();
+        let out = crate::core::test_isolation::with_root(tmp.path(), || generic_wrapper(&build_log));
+        assert!(out.contains("surfaced 2/2 diagnostics"), "out={out}");
+        assert!(out.contains("error C2065"), "out={out}");
+        assert!(out.contains("warning C4101"), "out={out}");
+        assert!(!out.contains("0 error(s), 0 warning(s)"), "out={out}");
+        assert!(out.contains("[00/80]"), "out={out}");
+        assert!(out.contains("[79/80]"), "out={out}");
     }
 }
