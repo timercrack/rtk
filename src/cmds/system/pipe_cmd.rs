@@ -36,8 +36,139 @@ pub fn resolve_filter(name: &str) -> Option<fn(&str) -> String> {
         "ecs" => Some(crate::cmds::php::ecs_cmd::filter_ecs_output),
         "phpstan" => Some(phpstan_wrapper),
         "pint" => Some(pint_wrapper),
+        "generic" | "term" => Some(generic_wrapper),
         _ => None,
     }
+}
+
+const GENERIC_MAX_CHARS: usize = 6000;
+const GENERIC_MAX_LINES: usize = 150;
+
+fn strip_ansi_sequences(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn generic_wrapper(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let normalized = input.replace("\r\n", "\n");
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    for raw_line in normalized.split('\n') {
+        let after_cr = match raw_line.rfind('\r') {
+            Some(pos) => &raw_line[pos + 1..],
+            None => raw_line,
+        };
+        cleaned_lines.push(strip_ansi_sequences(after_cr));
+    }
+
+    // Collapse consecutive identical non-empty lines (>= 4 repeats)
+    let mut collapsed: Vec<String> = Vec::with_capacity(cleaned_lines.len());
+    let mut idx = 0;
+    while idx < cleaned_lines.len() {
+        let line = &cleaned_lines[idx];
+        let mut end = idx + 1;
+        while end < cleaned_lines.len() && &cleaned_lines[end] == line {
+            end += 1;
+        }
+        let run_len = end - idx;
+        if run_len >= 4 && !line.is_empty() {
+            collapsed.push(line.clone());
+            collapsed.push(format!("... (repeated {} more times)", run_len - 1));
+        } else {
+            collapsed.extend_from_slice(&cleaned_lines[idx..end]);
+        }
+        idx = end;
+    }
+
+    let cleaned = collapsed.join("\n");
+    if cleaned.len() <= GENERIC_MAX_CHARS && collapsed.len() <= GENERIC_MAX_LINES {
+        return cleaned;
+    }
+
+    let head_budget = (GENERIC_MAX_CHARS * 45) / 100;
+    let tail_budget = (GENERIC_MAX_CHARS * 45) / 100;
+
+    let mut head_parts: Vec<&str> = Vec::new();
+    let mut head_bytes = 0usize;
+    let mut head_idx = 0usize;
+    while head_idx < collapsed.len() && head_bytes + collapsed[head_idx].len() < head_budget {
+        head_parts.push(&collapsed[head_idx]);
+        head_bytes += collapsed[head_idx].len() + 1;
+        head_idx += 1;
+    }
+    if head_parts.is_empty() && !cleaned.is_empty() {
+        let cut = cleaned.floor_char_boundary(head_budget.min(cleaned.len()));
+        head_parts.push(&cleaned[..cut]);
+    }
+
+    let mut tail_parts: Vec<&str> = Vec::new();
+    let mut tail_bytes = 0usize;
+    let mut tail_idx = collapsed.len();
+    while tail_idx > head_idx && tail_bytes + collapsed[tail_idx - 1].len() < tail_budget {
+        tail_idx -= 1;
+        tail_parts.push(&collapsed[tail_idx]);
+        tail_bytes += collapsed[tail_idx].len() + 1;
+    }
+    tail_parts.reverse();
+    if tail_parts.is_empty() && !cleaned.is_empty() {
+        let start = cleaned.ceil_char_boundary(cleaned.len().saturating_sub(tail_budget));
+        tail_parts.push(&cleaned[start..]);
+    }
+
+    let head_text = head_parts.join("\n");
+    let tail_text = tail_parts.join("\n");
+    let omitted_lines = tail_idx.saturating_sub(head_idx);
+    let omitted_bytes = cleaned
+        .len()
+        .saturating_sub(head_text.len() + tail_text.len());
+    let recall_hint = crate::core::tee::force_tee_hint(input, "pipe_generic")
+        .map(|h| format!(" {}", h))
+        .unwrap_or_default();
+
+    format!(
+        "{}\n... [rtk generic condensed: omitted ~{} bytes / {} lines{}] ...\n{}",
+        head_text, omitted_bytes, omitted_lines, recall_hint, tail_text
+    )
 }
 
 fn go_test_wrapper(input: &str) -> String {
@@ -888,5 +1019,26 @@ Total Test time (real) =   0.01 sec\n";
             );
             assert!(!out.contains("[see remaining:") && !out.contains("rtk recall"));
         });
+    }
+
+    #[test]
+    fn test_generic_wrapper_strips_ansi_progress_repeats_and_folds_large() {
+        assert!(resolve_filter("generic").is_some());
+        assert!(resolve_filter("term").is_some());
+
+        let short = "\x1b[32mOK\x1b[0m\r\nstep 1\rstep 2\rstep 3\ndup\ndup\ndup\ndup\ndup\nend";
+        let out = generic_wrapper(short);
+        assert_eq!(out, "OK\nstep 3\ndup\n... (repeated 4 more times)\nend");
+
+        let mut big = String::new();
+        for i in 0..300 {
+            big.push_str(&format!("entry-{i:04} payload-data-0123456789abcdef\n"));
+        }
+        let tmp = crate::core::test_isolation::tempdir();
+        let folded = crate::core::test_isolation::with_root(tmp.path(), || generic_wrapper(&big));
+        assert!(folded.contains("rtk generic condensed:"), "out={folded}");
+        assert!(folded.contains("entry-0000"), "out={folded}");
+        assert!(folded.contains("entry-0299"), "out={folded}");
+        assert!(folded.contains("rtk recall "), "out={folded}");
     }
 }
