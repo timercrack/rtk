@@ -199,6 +199,8 @@ pub fn classify_command(cmd: &str) -> Classification {
 
     // Normalize absolute binary paths: /usr/bin/grep → grep (#485)
     let cmd_normalized = strip_absolute_path(cmd_clean);
+    // Normalize Windows executable suffixes: curl.exe → curl, gradlew.bat → gradlew
+    let cmd_normalized = normalize_win_exe_command(&cmd_normalized);
     // Strip git global options: git -C /tmp status → git status (#163)
     let cmd_normalized = strip_git_global_opts(&cmd_normalized);
     // Normalize PHP tool paths: vendor/bin/phpunit, bin/phpunit, or composer
@@ -584,6 +586,32 @@ fn strip_absolute_path(cmd: &str) -> String {
     } else {
         cmd.to_string()
     }
+}
+
+/// Normalize Windows executable suffixes on the leading command token:
+/// `curl.exe -fsSL ...` -> `curl -fsSL ...`, `.\gradlew.bat build` -> `gradlew build`.
+fn normalize_win_exe_command(cmd: &str) -> String {
+    let first_ws = cmd.find([' ', '\t']);
+    let (first_word, rest) = match first_ws {
+        Some(pos) => (&cmd[..pos], &cmd[pos..]),
+        None => (cmd, ""),
+    };
+    let clean_word = first_word
+        .strip_prefix(".\\")
+        .or_else(|| first_word.strip_prefix("./"))
+        .unwrap_or(first_word);
+    // Do not touch full Windows paths with directories (e.g. `C:\foo\bar.exe`)
+    if clean_word.contains('\\') || clean_word.contains('/') {
+        return cmd.to_string();
+    }
+    let lower = clean_word.to_ascii_lowercase();
+    for suffix in [".exe", ".cmd", ".bat"] {
+        if lower.ends_with(suffix) && clean_word.len() > suffix.len() {
+            let stem = &clean_word[..clean_word.len() - suffix.len()];
+            return format!("{}{}", stem, rest);
+        }
+    }
+    cmd.to_string()
 }
 
 /// Whether one of the words of an env prefix is the `RTK_DISABLED=` assignment, or its
@@ -1049,6 +1077,23 @@ fn rewrite_single(
         || trimmed.contains(" & ");
     if !has_compound && (trimmed.starts_with("rtk ") || trimmed == "rtk") {
         return Some(trimmed.to_string());
+    }
+
+    // PowerShell call operator `&` at statement start (e.g. `& 'cargo' test`, `& curl.exe ...`).
+    // Must be handled before `rewrite_compound` tokenizes `&` as a Unix background operator.
+    if let Some(after_amp) = trimmed
+        .strip_prefix("& ")
+        .or_else(|| trimmed.strip_prefix("&\t"))
+    {
+        let inner = after_amp.trim_start();
+        if !inner.is_empty() && !inner.contains(" @") && !inner.starts_with('{') {
+            let unwrapped = unwrap_quoted_leading_word(inner);
+            if let Some(rewritten) =
+                rewrite_compound(&unwrapped, excluded, transparent_prefixes, 0)
+            {
+                return Some(rewritten);
+            }
+        }
     }
 
     rewrite_compound(trimmed, excluded, transparent_prefixes, 0)
@@ -2109,6 +2154,28 @@ fn rewrite_segment_inner(
         return None;
     }
 
+    // PowerShell call operator `&` (e.g. `& 'cargo' test`, `& curl.exe -fsSL ...`).
+    // Skip splatting (`@var`) so PowerShell array expansion is never broken.
+    if let Some(after_amp) = trimmed
+        .strip_prefix("& ")
+        .or_else(|| trimmed.strip_prefix("&\t"))
+    {
+        let inner = after_amp.trim_start();
+        if !inner.is_empty() && !inner.contains(" @") && !inner.starts_with('{') {
+            let unwrapped = unwrap_quoted_leading_word(inner);
+            if let Some(rewritten) = rewrite_segment_inner(
+                &unwrapped,
+                excluded,
+                transparent_prefixes,
+                context,
+                depth + 1,
+                shell_wrapper_depth,
+            ) {
+                return Some(rewritten);
+            }
+        }
+    }
+
     let (env_prefix, rest_after_env) = strip_disabled_prefix(trimmed);
     if !env_prefix.is_empty() {
         // #345: RTK_DISABLED=1 in env prefix → skip rewrite entirely
@@ -2308,6 +2375,8 @@ fn rewrite_segment_inner(
 /// Rewrite the command part of a segment (trailing redirects already split
 /// off) with `rule`, or `None` when this rule does not rewrite it.
 fn rewrite_command_part(rule: &RtkRule, cmd_part: &str) -> Option<String> {
+    let win_normalized = normalize_win_exe_command(cmd_part);
+    let cmd_part = win_normalized.as_str();
     if rule.rtk_cmd == "rtk cargo"
         && cmd_part
             .strip_prefix("cargo")
@@ -2666,6 +2735,31 @@ fn strip_word_prefix<'a>(cmd: &'a str, prefix: &str) -> Option<&'a str> {
     } else {
         None
     }
+}
+
+/// Unwrap single/double quotes around a leading PowerShell command word when it
+/// contains no whitespace (e.g. `'cargo' test` -> `cargo test`).
+fn unwrap_quoted_leading_word(cmd: &str) -> String {
+    let bytes = cmd.as_bytes();
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let quote = bytes[0];
+    if quote != b'\'' && quote != b'"' {
+        return cmd.to_string();
+    }
+    if let Some(rel_end) = cmd[1..].find(quote as char) {
+        let end = rel_end + 1;
+        let inner = &cmd[1..end];
+        let rest = &cmd[end + 1..];
+        if !inner.is_empty()
+            && !inner.chars().any(char::is_whitespace)
+            && (rest.is_empty() || rest.starts_with([' ', '\t']))
+        {
+            return format!("{}{}", inner, rest);
+        }
+    }
+    cmd.to_string()
 }
 
 #[cfg(test)]
@@ -9961,6 +10055,42 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("bash -c 'git status && bash -c \"cargo test\"'", &[]),
             Some("bash -c 'rtk git status && bash -c \"cargo test\"'".into())
+        );
+    }
+
+    #[test]
+    fn test_windows_exe_suffix_and_powershell_call_operator_rewrites() {
+        assert_eq!(
+            rewrite_command_no_prefixes("curl.exe -fsSL https://example.com", &[]),
+            Some("rtk curl -fsSL https://example.com".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git.exe status", &[]),
+            Some("rtk git status".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("cargo.exe clippy --all-targets", &[]),
+            Some("rtk cargo clippy --all-targets".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes(
+                "cargo ndk -t arm64-v8a clippy --release --lib -- -D warnings",
+                &[]
+            ),
+            Some("rtk cargo ndk -t arm64-v8a clippy --release --lib -- -D warnings".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("& 'cargo' test --lib", &[]),
+            Some("rtk cargo test --lib".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("& curl.exe -fsSL https://example.com", &[]),
+            Some("rtk curl -fsSL https://example.com".into())
+        );
+        // PowerShell splatting must NOT be rewritten
+        assert_eq!(
+            rewrite_command_no_prefixes("& 'cargo' @argList", &[]),
+            None
         );
     }
 }

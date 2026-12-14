@@ -540,8 +540,151 @@ fn run_antigravity_inner(input: &str) -> Value {
                 }
             })
         }
-        HookDecision::Defer => json!({ "decision": "allow" }),
+        HookDecision::Defer => {
+            if let Some(wrapped) = try_antigravity_ps_fallback(cmd) {
+                audit_log("rewrite", cmd, &wrapped);
+                json!({
+                    "decision": "allow",
+                    "reason": "Wrapped by rtk for safe PowerShell output condensing.",
+                    "overwrite": {
+                        "CommandLine": wrapped
+                    }
+                })
+            } else {
+                json!({ "decision": "allow" })
+            }
+        }
     }
+}
+
+/// Safe Windows/PowerShell fallback wrapper for Antigravity `run_command` when the
+/// standard RTK command rewriter defers. Only activates on a strict allowlist of
+/// high-output read/build commands without file redirections or interactive sessions.
+fn try_antigravity_ps_fallback(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.len() > 4000 || trimmed.contains('\n') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("rtk ") || lower == "rtk" || lower.contains("rtk.exe") {
+        return None;
+    }
+    if lower.contains("start-process")
+        || lower.contains("out-file")
+        || lower.contains("set-content")
+        || lower.contains("add-content")
+        || has_unquoted_file_redirect(trimmed)
+    {
+        return None;
+    }
+
+    let core = strip_leading_ps_setup(trimmed);
+    let first_token = core.split_whitespace().next()?;
+    let clean_first = first_token
+        .trim_matches(|c| c == '\'' || c == '"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(first_token)
+        .to_ascii_lowercase();
+
+    // Respect user's `[hooks] exclude_commands`
+    let excluded = crate::core::config::Config::load()
+        .map(|c| c.hooks.exclude_commands)
+        .unwrap_or_default();
+    let stem = clean_first
+        .strip_suffix(".exe")
+        .or_else(|| clean_first.strip_suffix(".bat"))
+        .or_else(|| clean_first.strip_suffix(".cmd"))
+        .unwrap_or(&clean_first);
+    if excluded.iter().any(|e| e.eq_ignore_ascii_case(stem)) {
+        return None;
+    }
+
+    let rest_after_first = core[first_token.len()..].trim();
+    let allowed = match clean_first.as_str() {
+        "select-string" | "get-childitem" | "gci" | "get-content" | "gc" | "get-winevent"
+        | "cmake" | "cmake.exe" | "msbuild" | "msbuild.exe" => true,
+        "adb" | "adb.exe" => {
+            // Exclude interactive `adb shell` (no remote command after `shell`)
+            let words: Vec<&str> = rest_after_first.split_whitespace().collect();
+            !(words.last().is_some_and(|w| w.eq_ignore_ascii_case("shell")))
+        }
+        "cmd" | "cmd.exe" => rest_after_first
+            .split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case("/c")),
+        _ => false,
+    };
+
+    if !allowed {
+        return None;
+    }
+
+    Some(format!(
+        "$global:__rtk_ec = 0; & {{ {trimmed}; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $global:__rtk_ec = $LASTEXITCODE }} elseif (-not $?) {{ $global:__rtk_ec = 1 }} }} 2>&1 | rtk pipe -f generic; if ($global:__rtk_ec -ne 0) {{ exit $global:__rtk_ec }}"
+    ))
+}
+
+fn strip_leading_ps_setup(cmd: &str) -> &str {
+    let mut s = cmd.trim();
+    for _ in 0..6 {
+        let lower = s.to_ascii_lowercase();
+        let is_setup = lower.starts_with("set-location ")
+            || lower.starts_with("sl ")
+            || lower.starts_with("cd ")
+            || lower.starts_with("pushd ")
+            || lower.starts_with("$env:")
+            || lower.starts_with("$erroractionpreference")
+            || lower.starts_with("[console]::");
+        if is_setup
+            && let Some(semi) = find_unquoted_semicolon(s)
+        {
+            s = s[semi + 1..].trim_start();
+            continue;
+        }
+        if let Some(after_amp) = s.strip_prefix("& ").or_else(|| s.strip_prefix("&\t")) {
+            s = after_amp.trim_start();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+fn find_unquoted_semicolon(s: &str) -> Option<usize> {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b';' if !in_single && !in_double => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn has_unquoted_file_redirect(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'>' if !in_single && !in_double => {
+                // Allow `2>&1` / `*>&1` stream merges, reject file redirects like `> file` or `>> file`
+                let is_stream_merge = bytes.get(i + 1) == Some(&b'&');
+                if !is_stream_merge {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 // ── Vibe hook ─────────────────────────────────────────────────
@@ -3707,6 +3850,45 @@ mod tests {
         let v = run_antigravity_inner(&antigravity_input("definitely-not-a-real-binary --foo"));
         assert_eq!(v["decision"], "allow");
         assert!(v.get("overwrite").is_none());
+    }
+
+    #[test]
+    fn test_antigravity_ps_fallback_allowlist_and_guards() {
+        let wrapped = run_antigravity_inner(&antigravity_input(
+            "Select-String -LiteralPath big.log -Pattern error",
+        ));
+        let cmd = wrapped
+            .pointer("/overwrite/CommandLine")
+            .and_then(Value::as_str)
+            .expect("Select-String must be wrapped");
+        assert!(cmd.contains("rtk pipe -f generic"), "cmd={cmd}");
+        assert!(cmd.contains("$global:__rtk_ec"), "cmd={cmd}");
+
+        let gci = run_antigravity_inner(&antigravity_input("Get-ChildItem D:\\Github"));
+        assert!(gci.get("overwrite").is_some());
+
+        let cmake = run_antigravity_inner(&antigravity_input(
+            "cmake --build build/x64 --config Release",
+        ));
+        assert!(cmake.get("overwrite").is_some());
+
+        let adb_ok = run_antigravity_inner(&antigravity_input("adb devices -l"));
+        assert!(adb_ok.get("overwrite").is_some());
+
+        // Guards: interactive adb shell, file redirects, multiline, and rtk bypass must pass through
+        for skip in [
+            "adb shell",
+            "Select-String -Path a.log -Pattern foo > out.txt",
+            "Get-ChildItem . | Out-File list.txt",
+            "rtk bypass Select-String -Path a.log -Pattern foo",
+            "Select-String -Path a.log -Pattern foo\nWrite-Output done",
+        ] {
+            let v = run_antigravity_inner(&antigravity_input(skip));
+            assert!(
+                v.get("overwrite").is_none(),
+                "expected passthrough for {skip:?}, got {v}"
+            );
+        }
     }
 
     #[test]

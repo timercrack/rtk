@@ -22,6 +22,7 @@ pub enum CargoCommand {
     Install,
     Nextest,
     Fmt,
+    Ndk,
 }
 
 impl CargoCommand {
@@ -34,6 +35,7 @@ impl CargoCommand {
             Self::Install => "install",
             Self::Nextest => "nextest",
             Self::Fmt => "fmt",
+            Self::Ndk => "ndk",
         }
     }
 
@@ -63,6 +65,7 @@ impl CargoCommand {
                     Self::Install,
                     Self::Nextest,
                     Self::Fmt,
+                    Self::Ndk,
                 ]
                 .into_iter()
                 .find(|command| command.as_str() == token.text)
@@ -132,7 +135,24 @@ pub fn run(args: &[OsString], verbose: u8) -> Result<i32> {
         CargoCommand::Install => run_install(args, verbose),
         CargoCommand::Nextest => run_nextest(args, verbose),
         CargoCommand::Fmt => runner::run_passthrough("cargo", args, verbose),
+        CargoCommand::Ndk => run_ndk(args, &command_args, verbose),
     }
+}
+
+fn run_ndk(args: &[OsString], command_args: &[String], verbose: u8) -> Result<i32> {
+    // Route `cargo ndk [ndk-opts...] <clippy|check|test|build> ...` to the matching
+    // cargo output filter while forwarding all original OS args verbatim.
+    for arg in command_args {
+        match arg.as_str() {
+            "clippy" => return run_clippy(args, command_args, verbose),
+            "check" => return run_check(args, command_args, verbose),
+            "test" => return run_test(args, verbose),
+            "build" => return run_build(args, command_args, verbose),
+            "--" => break,
+            _ => {}
+        }
+    }
+    run_build(args, command_args, verbose)
 }
 
 // --- Stream handlers ---
@@ -3601,5 +3621,23 @@ error: could not compile `rtk` (test "repro_compile_fail") due to 1 previous err
             result
         );
         assert!(result.contains("could not compile"), "got: {}", result);
+    }
+
+    #[test]
+    fn test_cargo_command_parse_ndk() {
+        let parsed = CargoCommand::parse(&[
+            "ndk",
+            "-t",
+            "arm64-v8a",
+            "clippy",
+            "--release",
+            "--lib",
+            "--",
+            "-D",
+            "warnings",
+        ]);
+        let (cmd, idx) = parsed.expect("cargo ndk must parse");
+        assert_eq!(cmd.as_str(), "ndk");
+        assert_eq!(idx, 0);
     }
 }
