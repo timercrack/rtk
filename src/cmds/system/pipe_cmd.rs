@@ -41,14 +41,14 @@ pub fn resolve_filter(name: &str) -> Option<fn(&str) -> String> {
     }
 }
 
-const GENERIC_MAX_CHARS: usize = 2400;
-const GENERIC_MAX_LINES: usize = 40;
-const GENERIC_HEAD_MAX_LINES: usize = 8;
-const GENERIC_HEAD_MAX_BYTES: usize = 600;
-const GENERIC_TAIL_MAX_LINES: usize = 20;
-const GENERIC_TAIL_MAX_BYTES: usize = 1200;
+const GENERIC_MAX_CHARS: usize = 1800;
+const GENERIC_MAX_LINES: usize = 25;
+const GENERIC_HEAD_MAX_LINES: usize = 5;
+const GENERIC_HEAD_MAX_BYTES: usize = 450;
+const GENERIC_TAIL_MAX_LINES: usize = 15;
+const GENERIC_TAIL_MAX_BYTES: usize = 1000;
 const GENERIC_DIAG_MAX_LINES: usize = 15;
-const GENERIC_DIAG_MAX_BYTES: usize = 1000;
+const GENERIC_DIAG_MAX_BYTES: usize = 900;
 
 fn is_diagnostic_line(line: &str) -> bool {
     let trimmed = line.trim();
@@ -1129,7 +1129,7 @@ Total Test time (real) =   0.01 sec\n";
         assert!(folded.contains("entry-0299"), "out={folded}");
         assert!(folded.contains("rtk recall "), "out={folded}");
         assert!(
-            folded.len() < 2600,
+            folded.len() < 1900,
             "expected aggressive condensation, len={}",
             folded.len()
         );
